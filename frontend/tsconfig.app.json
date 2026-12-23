@@ -12,7 +12,8 @@
     "src/components/prompts/Delete.vue",
     "src/components/prompts/FileList.vue",
     "src/components/prompts/Rename.vue",
-    "src/components/prompts/Share.vue"
+    "src/components/prompts/Share.vue",
+    "src/components/prompts/Burn.vue"
   ],
   "compilerOptions": {
     "composite": true,

@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""burn — admin CLI for burnd (mint / ls / rm).
+
+Config: reads KEY=VALUE lines from $BURN_ENV (default /etc/burn/burn.env).
+Required: BURN_KEY. Optional: BURN_ADMIN (default http://127.0.0.1:8099).
+
+    burn mint <path> [--ttl 24h] [--grace 90] [--rm]
+    burn ls
+    burn rm <token>
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+
+def load_env(path):
+    cfg = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, _, v = line.partition("=")
+                    cfg[k.strip()] = v.strip()
+    except OSError:
+        pass
+    for k in ("BURN_KEY", "BURN_ADMIN"):
+        if os.environ.get(k):
+            cfg[k] = os.environ[k]
+    return cfg
+
+
+def parse_ttl(s):
+    m = re.fullmatch(r"(\d+)([smhd]?)", str(s).strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad duration: {s}")
+    n = int(m.group(1))
+    return n * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def call(cfg, method, route, body=None):
+    url = cfg.get("BURN_ADMIN", "http://127.0.0.1:8099").rstrip("/") + route
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("X-Burn-Key", cfg["BURN_KEY"])
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error", e.reason)
+        except ValueError:
+            msg = e.reason
+        sys.exit(f"error {e.code}: {msg}")
+    except urllib.error.URLError as e:
+        sys.exit(f"cannot reach burnd: {e.reason}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="burn")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    m = sub.add_parser("mint", help="mint a one-time link")
+    m.add_argument("path")
+    m.add_argument("--ttl", type=parse_ttl, default=None,
+                   help="link lifetime, e.g. 30m 24h 7d (default: server BURN_TTL)")
+    m.add_argument("--grace", type=parse_ttl, default=None,
+                   help="retry window after a broken download (default: server BURN_GRACE)")
+
+    sub.add_parser("ls", help="list tokens")
+
+    r = sub.add_parser("rm", help="revoke a token")
+    r.add_argument("token")
+
+    args = p.parse_args()
+    cfg = load_env(os.environ.get("BURN_ENV", "/etc/burn/burn.env"))
+    if not cfg.get("BURN_KEY"):
+        sys.exit("BURN_KEY not set (env file or environment)")
+
+    if args.cmd == "mint":
+        path = args.path
+        if not path.startswith("/"):
+            root = cfg.get("BURN_ROOT", "/opt/filebrowser/storage")
+            path = root.rstrip("/") + "/" + path
+        body = {"path": os.path.abspath(path)}
+        if args.ttl is not None:
+            body["ttl"] = args.ttl
+        if args.grace is not None:
+            body["grace"] = args.grace
+        res = call(cfg, "POST", "/_admin/mint", body)
+        print(res["url"])
+        print(res["dl_url"], file=sys.stderr)
+    elif args.cmd == "ls":
+        res = call(cfg, "GET", "/_admin/list")
+        for t in res["tokens"]:
+            flag = "usable" if t["usable"] else "dead"
+            exp = __import__("time").strftime("%m-%d %H:%M",
+                                              __import__("time").localtime(t["expires"]))
+            print(f"{t['token']}  {flag:6}  exp {exp}  tries {t['attempts']}  {t['path']}")
+    elif args.cmd == "rm":
+        call(cfg, "POST", "/_admin/revoke", {"token": args.token})
+        print("revoked")
+
+
+if __name__ == "__main__":
+    main()

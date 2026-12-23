@@ -19,6 +19,12 @@
             show="share"
           />
           <action
+            v-if="headerButtons.burn"
+            icon="local_fire_department"
+            :label="t('buttons.burn')"
+            show="burn"
+          />
+          <action
             v-if="headerButtons.rename"
             icon="mode_edit"
             :label="t('buttons.rename')"
@@ -96,6 +102,12 @@
         icon="share"
         :label="t('buttons.share')"
         show="share"
+      />
+      <action
+        v-if="headerButtons.burn"
+        icon="local_fire_department"
+        :label="t('buttons.burn')"
+        show="burn"
       />
       <action
         v-if="headerButtons.rename"
@@ -267,6 +279,12 @@
             icon="share"
             :label="t('buttons.share')"
             show="share"
+          />
+          <action
+            v-if="headerButtons.burn"
+            icon="local_fire_department"
+            :label="t('buttons.burn')"
+            show="burn"
           />
           <action
             v-if="headerButtons.rename"
@@ -485,6 +503,11 @@ const headerButtons = computed(() => {
       fileStore.selectedCount === 1 &&
       authStore.user?.perm.share &&
       authStore.user?.perm.download,
+    burn:
+      fileStore.selectedCount === 1 &&
+      authStore.user?.perm.share &&
+      authStore.user?.perm.download &&
+      fileStore.req?.items?.[fileStore.selected[0]]?.isDir === false,
     move: fileStore.selectedCount > 0 && authStore.user?.perm.rename,
     copy: fileStore.selectedCount > 0 && authStore.user?.perm.create,
   };

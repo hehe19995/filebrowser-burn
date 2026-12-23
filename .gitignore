@@ -37,3 +37,7 @@ build/
 
 default.nix
 Dockerfile.dev
+
+# local build artifacts
+/filebrowser-burn
+/fb-darwin
