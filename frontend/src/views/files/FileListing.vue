@@ -506,8 +506,7 @@ const headerButtons = computed(() => {
     burn:
       fileStore.selectedCount === 1 &&
       authStore.user?.perm.share &&
-      authStore.user?.perm.download &&
-      fileStore.req?.items?.[fileStore.selected[0]]?.isDir === false,
+      authStore.user?.perm.download,
     move: fileStore.selectedCount > 0 && authStore.user?.perm.rename,
     copy: fileStore.selectedCount > 0 && authStore.user?.perm.create,
   };

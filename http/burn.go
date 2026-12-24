@@ -3,7 +3,6 @@ package fbhttp
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,8 +13,9 @@ import (
 	"time"
 )
 
-// burnPostHandler mints a one-time download link for a single file by calling
-// the local burnd sidecar (https://127.0.0.1:8099-style loopback service).
+// burnPostHandler mints a one-time download link for a file or directory by
+// calling the local burnd sidecar (https://127.0.0.1:8099-style loopback service).
+// Directories are archived into a temporary zip snapshot by burnd.
 // It is configured entirely through environment variables:
 //
 //	FILEBROWSER_BURN_URL  base URL of burnd, e.g. http://172.17.0.1:8099
@@ -30,13 +30,9 @@ var burnPostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request,
 	}
 
 	// Same validation as sharePostHandler: only paths that currently exist and
-	// are inside the user's scope may be linked.
-	info, err := d.user.Fs.Stat(r.URL.Path)
-	if err != nil {
+	// are inside the user's scope may be linked. Directories are archived by burnd.
+	if _, err := d.user.Fs.Stat(r.URL.Path); err != nil {
 		return errToStatus(err), err
-	}
-	if info.IsDir() {
-		return http.StatusBadRequest, errors.New("burn links support single files only")
 	}
 
 	reqBody := map[string]interface{}{
@@ -61,7 +57,7 @@ var burnPostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Burn-Key", burnKey)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return http.StatusBadGateway, fmt.Errorf("burnd unreachable: %w", err)
@@ -73,7 +69,18 @@ var burnPostHandler = withPermShare(func(w http.ResponseWriter, r *http.Request,
 		return http.StatusInternalServerError, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return http.StatusBadGateway, fmt.Errorf("burnd mint failed: %s", strings.TrimSpace(string(raw)))
+		status := http.StatusBadGateway
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusInsufficientStorage:
+			status = resp.StatusCode
+		}
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errResp) == nil && errResp.Error != "" {
+			return status, fmt.Errorf("%s", errResp.Error)
+		}
+		return status, fmt.Errorf("burnd mint failed: %s", strings.TrimSpace(string(raw)))
 	}
 
 	var mintResp struct {
