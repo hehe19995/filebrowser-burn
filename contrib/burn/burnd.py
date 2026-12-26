@@ -1,36 +1,38 @@
 #!/usr/bin/env python3
-"""burnd — one-time download sidecar for filebrowser (阅后即焚).
+"""burnd — one-time download & upload sidecar for filebrowser (阅后即焚).
 
 Public surface (Caddy routes only /b/* to this port):
-    GET  /b/<token>     landing page — does NOT consume the token
-    HEAD /b/<token>     validity check — does NOT consume
-    POST /b/<token>     consume + download (landing-page button)
-    GET  /b/<token>/d   consume + download (curl/direct use)
+    GET  /b/<token>         landing page — does NOT consume the token
+    HEAD /b/<token>         validity check — does NOT consume
+    POST /b/<token>         consume + download (landing-page button)
+    GET  /b/<token>/d       consume + download (curl/direct use)
+    POST /b/<token>/begin   lock upload session (multi-file one-time upload)
+    POST /b/<token>/file    stream one file into active upload session
+    POST /b/<token>/commit  finalize upload into target dir & burn token
+    POST /b/<token>/abort   cancel active upload session & restore token
 
 Admin API (loopback only, X-Burn-Key header):
-    POST /_admin/mint    {"path","ttl"?,"grace"?}
+    POST /_admin/mint        {"path","ttl"?,"grace"?}
+    POST /_admin/mint_upload {"path","ttl"?,"max_bytes"?}
     GET  /_admin/list
-    POST /_admin/revoke  {"token"}
-
-Semantics: a token survives until the first download that streams to
-completion — that burns it instantly. If a download breaks mid-stream,
-the token stays usable inside a per-attempt grace window (default 90s)
-so the client can retry; grace expiry burns it too. TTL (default 24h)
-is the hard outer bound.
+    POST /_admin/revoke      {"token"}
 
 Env:
-    BURN_ROOT         file root tokens may resolve into (required)
-    BURN_DB           token store path      (default /var/lib/burn/tokens.json)
-    BURN_CACHE        temp zip dir for dirs (default <dir of BURN_DB>/cache)
-    BURN_MAX_DIR_BYTES max folder size      (default 1073741824 = 1 GiB)
-    BURN_CLEAN_INTERVAL cache sweep seconds (default 600)
-    BURN_ADDR         listen addr           (default 127.0.0.1:8099)
-    BURN_KEY          admin shared secret   (required)
-    BURN_TTL          default TTL seconds   (default 86400)
-    BURN_GRACE        default grace seconds (default 90)
-    BURN_PUBLIC_BASE  base URL in minted links (default http://127.0.0.1:8099)
+    BURN_ROOT            file root tokens may resolve into (required)
+    BURN_DB              token store path      (default /var/lib/burn/tokens.json)
+    BURN_CACHE           temp dir for zips/uploads (default <dir of BURN_DB>/cache)
+    BURN_MAX_DIR_BYTES   max folder zip size   (default 1073741824 = 1 GiB)
+    BURN_UPLOAD_MAX      default upload limit  (default 524288000 = 500 MiB)
+    BURN_UPLOAD_IDLE     upload idle timeout s (default 300)
+    BURN_CLEAN_INTERVAL  cache sweep seconds   (default 600)
+    BURN_ADDR            listen addr           (default 127.0.0.1:8099)
+    BURN_KEY             admin shared secret   (required)
+    BURN_TTL             default TTL seconds   (default 86400)
+    BURN_GRACE           default grace seconds (default 90)
+    BURN_PUBLIC_BASE     base URL in minted links (default http://127.0.0.1:8099)
 """
 
+import errno
 import hmac
 import html
 import json
@@ -53,12 +55,14 @@ KEY = os.environ.get("BURN_KEY", "")
 DEF_TTL = int(os.environ.get("BURN_TTL", "86400"))
 DEF_GRACE = int(os.environ.get("BURN_GRACE", "90"))
 MAX_DIR_BYTES = int(os.environ.get("BURN_MAX_DIR_BYTES", str(1024 * 1024 * 1024)))
+DEF_UPLOAD_MAX = int(os.environ.get("BURN_UPLOAD_MAX", str(500 * 1024 * 1024)))
+UPLOAD_IDLE_TIMEOUT = int(os.environ.get("BURN_UPLOAD_IDLE", "300"))
 CLEAN_INTERVAL = int(os.environ.get("BURN_CLEAN_INTERVAL", "600"))
 BASE = os.environ.get("BURN_PUBLIC_BASE", "http://" + ADDR).rstrip("/")
 
 PRUNE_AGE = 86400  # burned/expired records are dropped after a day
 TMP_MAX_AGE = 600  # stale .tmp archives older than 10 min are removed
-DISK_RESERVE = 64 * 1024 * 1024  # keep at least 64 MiB free when zipping
+DISK_RESERVE = 64 * 1024 * 1024  # keep at least 64 MiB free when zipping/uploading
 
 
 class Store:
@@ -90,6 +94,8 @@ STORE = None  # set in main()
 def usable(rec, now):
     if rec["state"] == "burned" or now >= rec["expires"]:
         return False
+    if rec.get("kind") == "upload":
+        return True
     if rec["state"] == "grace" and now >= rec["deadline"]:
         return False
     return True
@@ -99,6 +105,15 @@ def in_dir(path, base):
     return path == base or path.startswith(base + os.sep)
 
 
+def resolve_root_path(raw):
+    strip = os.environ.get("BURN_STRIP_PREFIX", "").rstrip("/")
+    if strip and (raw == strip or raw.startswith(strip + "/")):
+        raw = ROOT + raw[len(strip):]
+    elif not raw.startswith("/"):
+        raw = ROOT + "/" + raw
+    return os.path.realpath(raw)
+
+
 def path_allowed(rec):
     path = rec["path"]
     base = CACHE if rec.get("ephemeral") else ROOT
@@ -106,29 +121,106 @@ def path_allowed(rec):
     return rp == path and in_dir(rp, base)
 
 
-def remove_ephemeral(rec):
-    if not rec or not rec.get("ephemeral"):
+def remove_cache_file(path):
+    if not path:
         return False
-    path = os.path.abspath(rec.get("path", ""))
-    if not path.startswith(CACHE + os.sep):
+    ap = os.path.abspath(path)
+    if not ap.startswith(CACHE + os.sep):
         return False
     try:
-        os.unlink(path)
-        print(f"removed temp archive {os.path.basename(path)}", flush=True)
+        os.unlink(ap)
         return True
     except FileNotFoundError:
         return False
     except OSError as e:
-        print(f"failed to remove temp archive {path}: {e}", flush=True)
+        print(f"failed to remove cache file {ap}: {e}", flush=True)
         return False
+
+
+def remove_ephemeral(rec):
+    if not rec or not rec.get("ephemeral"):
+        return False
+    if remove_cache_file(rec.get("path", "")):
+        print(f"removed temp archive {os.path.basename(rec.get('path', ''))}", flush=True)
+        return True
+    return False
+
+
+def remove_staged(staged):
+    removed = 0
+    for item in staged or []:
+        if remove_cache_file(item.get("tmp", "")):
+            removed += 1
+    return removed
+
+
+def sanitize_filename(raw):
+    name = urllib.parse.unquote(str(raw or ""))
+    name = name.replace("\\", "/")
+    name = name.split("/")[-1]
+    name = "".join(ch for ch in name if ord(ch) >= 32 and ch != "\x7f").strip()
+    if not name or name in (".", ".."):
+        return None
+    if name.startswith("."):
+        name = "_" + name
+    if len(name) > 200:
+        stem, ext = os.path.splitext(name)
+        name = stem[: max(1, 200 - len(ext))] + ext
+    return name
+
+
+def unique_dest(dest_dir, filename):
+    candidate = os.path.join(dest_dir, filename)
+    if not os.path.exists(candidate):
+        return candidate, filename
+    stem, ext = os.path.splitext(filename)
+    i = 1
+    while True:
+        alt = f"{stem} ({i}){ext}"
+        candidate = os.path.join(dest_dir, alt)
+        if not os.path.exists(candidate):
+            return candidate, alt
+        i += 1
+
+
+def move_into_place(src, dst):
+    try:
+        os.replace(src, dst)
+    except OSError as e:
+        if e.errno == errno.EXDEV:
+            shutil.move(src, dst)
+        else:
+            raise
 
 
 def cleanup_cache():
     now = time.time()
     to_remove = []
+    staged_to_remove = []
     active_paths = set()
+    dirty = False
     with STORE.lock:
         for rec in STORE.tokens.values():
+            if rec.get("kind") == "upload":
+                staged = rec.get("staged") or []
+                if rec["state"] == "uploading":
+                    idle = now - (rec.get("last_activity") or rec["created"])
+                    if now >= rec["expires"] or idle >= UPLOAD_IDLE_TIMEOUT:
+                        staged_to_remove.extend(staged)
+                        rec["staged"] = []
+                        rec["session_id"] = None
+                        rec["uploaded_bytes"] = 0
+                        if now < rec["expires"]:
+                            rec["state"] = "new"
+                        dirty = True
+                    else:
+                        for item in staged:
+                            active_paths.add(os.path.abspath(item["tmp"]))
+                elif staged:
+                    staged_to_remove.extend(staged)
+                    rec["staged"] = []
+                    dirty = True
+                continue
             if not rec.get("ephemeral"):
                 continue
             if usable(rec, now):
@@ -137,13 +229,14 @@ def cleanup_cache():
                 to_remove.append(rec)
         before = len(STORE.tokens)
         STORE.prune(now)
-        if len(STORE.tokens) != before:
+        if dirty or len(STORE.tokens) != before:
             STORE.save()
 
     removed = 0
     for rec in to_remove:
         if remove_ephemeral(rec):
             removed += 1
+    removed += remove_staged(staged_to_remove)
 
     # Also drop orphan archives and stale .tmp files left after crashes.
     try:
@@ -155,12 +248,14 @@ def cleanup_cache():
             if not entry.is_file(follow_symlinks=False):
                 continue
             ap = os.path.abspath(entry.path)
+            if ap in active_paths:
+                continue
             if entry.name.endswith(".tmp"):
                 if now - entry.stat(follow_symlinks=False).st_mtime > TMP_MAX_AGE:
                     os.unlink(ap)
                     removed += 1
                     print(f"removed stale temp {entry.name}", flush=True)
-            elif ap not in active_paths:
+            else:
                 os.unlink(ap)
                 removed += 1
                 print(f"removed orphan archive {entry.name}", flush=True)
@@ -278,7 +373,249 @@ def gone_html():
     return PAGE.format(
         title="链接已失效",
         body='<p class="name">此链接已失效</p>'
-             '<p class="hint">文件已被下载过一次，或链接已过期。</p>')
+             '<p class="hint">链接已被使用，或已过期。</p>')
+
+
+UPLOAD_PAGE = """<!doctype html><html lang="zh"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>一次性上传</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#14161a;color:#e8e8e8;
+font:15px/1.6 -apple-system,system-ui,sans-serif;padding:1.2em}
+main{width:100%;max-width:30em;padding:1.8em;background:#1c1f26;border:1px solid #2b303b;border-radius:14px;text-align:center}
+.title{margin:0;font-size:1.25em;font-weight:600;word-break:break-all}
+.meta{margin:.35em 0 1.2em;color:#9aa0a6;font-size:.9em}
+.drop{border:2px dashed #3a4150;border-radius:10px;padding:1.6em 1em;cursor:pointer;transition:border-color .15s,background .15s}
+.drop.over{border-color:#4f8ef7;background:rgba(79,142,247,.08)}
+.drop p{margin:0;color:#c2c7d0}
+.drop small{color:#7d8594}
+.list{margin:1em 0 0;padding:0;list-style:none;text-align:left;max-height:14em;overflow:auto}
+.list li{display:flex;align-items:center;justify-content:space-between;gap:.6em;padding:.45em .6em;
+border-radius:6px;background:#14161a;margin-bottom:.4em;font-size:.9em}
+.list .fn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.list .sz{color:#8c93a0;flex-shrink:0;font-size:.85em}
+.list .rm{background:none;border:0;color:#8c93a0;cursor:pointer;font-size:1.1em;padding:0 .3em;margin:0}
+.list .rm:hover{color:#f26b6b}
+.summary{margin:.7em 0 0;font-size:.88em;color:#9aa0a6}
+.summary.err{color:#f26b6b}
+.bar-wrap{display:none;margin-top:1em;background:#14161a;border-radius:8px;overflow:hidden;height:8px}
+.bar{height:100%;width:0%;background:#4f8ef7;transition:width .1s}
+.status{margin:.7em 0 0;font-size:.9em;color:#c2c7d0;min-height:1.4em}
+.status.err{color:#f26b6b}
+.status.ok{color:#52c480}
+.actions{display:flex;gap:.6em;justify-content:center;margin-top:1.1em}
+button.primary,button.ghost{padding:.68em 1.4em;font-size:.95em;border:0;border-radius:8px;cursor:pointer}
+button.primary{background:#4f8ef7;color:#fff}
+button.primary:hover:not(:disabled){background:#3b76e0}
+button.primary:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:#2a2f3a;color:#d6dae2}
+button.ghost:hover:not(:disabled){background:#353b49}
+.hint{margin:1.2em 0 0;font-size:.82em;color:#777}
+</style></head><body><main>
+<p class="title">一次性上传</p>
+<p class="meta">总上限 __MAX_HUMAN__ · 有效期至 __EXPIRES__</p>
+<div id="form-area">
+  <div id="drop" class="drop">
+    <p>点击选择文件，或拖拽到此处</p>
+    <small>支持一次选择多个文件</small>
+    <input id="picker" type="file" multiple hidden>
+  </div>
+  <ul id="list" class="list"></ul>
+  <p id="summary" class="summary"></p>
+  <div id="bar-wrap" class="bar-wrap"><div id="bar" class="bar"></div></div>
+  <p id="status" class="status"></p>
+  <div class="actions">
+    <button id="cancel" type="button" class="ghost" style="display:none">取消</button>
+    <button id="submit" type="button" class="primary" disabled>上传并销毁链接</button>
+  </div>
+</div>
+<p class="hint">本链接仅可提交一次，上传完成后永久失效。</p>
+</main>
+<script>
+const MAX_BYTES = __MAX_BYTES__;
+const TOKEN_BASE = location.pathname.replace(/\/+$/, "");
+const drop = document.getElementById("drop");
+const picker = document.getElementById("picker");
+const listEl = document.getElementById("list");
+const summaryEl = document.getElementById("summary");
+const statusEl = document.getElementById("status");
+const barWrap = document.getElementById("bar-wrap");
+const bar = document.getElementById("bar");
+const submitBtn = document.getElementById("submit");
+const cancelBtn = document.getElementById("cancel");
+const formArea = document.getElementById("form-area");
+
+let files = [];
+let uploading = false;
+let currentXhr = null;
+let activeSession = null;
+let aborted = false;
+
+function human(n) {
+  const units = ["B","KB","MB","GB","TB"];
+  for (let i = 0; i < units.length; i++) {
+    if (n < 1024 || i === units.length - 1) return i === 0 ? n + " B" : n.toFixed(1) + " " + units[i];
+    n /= 1024;
+  }
+}
+
+function render() {
+  listEl.innerHTML = "";
+  let total = 0;
+  files.forEach((f, idx) => {
+    total += f.size;
+    const li = document.createElement("li");
+    const fn = document.createElement("span");
+    fn.className = "fn";
+    fn.textContent = f.name;
+    const sz = document.createElement("span");
+    sz.className = "sz";
+    sz.textContent = human(f.size);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "rm";
+    rm.textContent = "×";
+    rm.disabled = uploading;
+    rm.onclick = () => { files.splice(idx, 1); render(); };
+    li.append(fn, sz, rm);
+    listEl.appendChild(li);
+  });
+  if (files.length === 0) {
+    summaryEl.textContent = "";
+    summaryEl.className = "summary";
+    submitBtn.disabled = true;
+    return;
+  }
+  if (total > MAX_BYTES) {
+    summaryEl.textContent = `已选 ${files.length} 个文件，共 ${human(total)}（超过上限 ${human(MAX_BYTES)}）`;
+    summaryEl.className = "summary err";
+    submitBtn.disabled = true;
+  } else {
+    summaryEl.textContent = `已选 ${files.length} 个文件，共 ${human(total)}`;
+    summaryEl.className = "summary";
+    submitBtn.disabled = uploading;
+  }
+}
+
+function addFiles(fileList) {
+  if (uploading) return;
+  for (const f of fileList) files.push(f);
+  statusEl.textContent = "";
+  statusEl.className = "status";
+  render();
+}
+
+drop.onclick = () => { if (!uploading) picker.click(); };
+picker.onchange = () => { addFiles(picker.files); picker.value = ""; };
+drop.ondragover = (e) => { e.preventDefault(); if (!uploading) drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
+};
+
+async function postJson(url, headers = {}) {
+  const res = await fetch(url, { method: "POST", headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function uploadOne(file, session, uploadedBefore, grandTotal) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    currentXhr = xhr;
+    xhr.open("POST", TOKEN_BASE + "/file");
+    xhr.setRequestHeader("X-Upload-Session", session);
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && grandTotal > 0) {
+        const pct = Math.min(100, Math.round(((uploadedBefore + e.loaded) / grandTotal) * 100));
+        bar.style.width = pct + "%";
+        statusEl.textContent = `正在上传 ${file.name}（${pct}%）`;
+      }
+    };
+    xhr.onload = () => {
+      currentXhr = null;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        let msg = "HTTP " + xhr.status;
+        try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => { currentXhr = null; reject(new Error("网络中断")); };
+    xhr.onabort = () => { currentXhr = null; reject(new Error("已取消")); };
+    xhr.send(file);
+  });
+}
+
+async function abortSession() {
+  if (!activeSession) return;
+  const s = activeSession;
+  activeSession = null;
+  try { await fetch(TOKEN_BASE + "/abort", { method: "POST", headers: { "X-Upload-Session": s } }); } catch {}
+}
+
+cancelBtn.onclick = async () => {
+  aborted = true;
+  if (currentXhr) currentXhr.abort();
+  await abortSession();
+};
+
+submitBtn.onclick = async () => {
+  if (uploading || files.length === 0) return;
+  uploading = true;
+  aborted = false;
+  submitBtn.disabled = true;
+  cancelBtn.style.display = "inline-block";
+  barWrap.style.display = "block";
+  bar.style.width = "0%";
+  statusEl.className = "status";
+  statusEl.textContent = "正在建立上传会话...";
+  render();
+  const grandTotal = files.reduce((a, f) => a + f.size, 0);
+  try {
+    const begin = await postJson(TOKEN_BASE + "/begin");
+    activeSession = begin.session;
+    let doneBytes = 0;
+    for (let i = 0; i < files.length; i++) {
+      if (aborted) throw new Error("已取消");
+      const f = files[i];
+      statusEl.textContent = `正在上传 (${i + 1}/${files.length}) ${f.name}...`;
+      await uploadOne(f, activeSession, doneBytes, grandTotal);
+      doneBytes += f.size;
+      if (grandTotal > 0) bar.style.width = Math.min(100, Math.round((doneBytes / grandTotal) * 100)) + "%";
+    }
+    statusEl.textContent = "正在保存文件...";
+    const res = await postJson(TOKEN_BASE + "/commit", { "X-Upload-Session": activeSession });
+    activeSession = null;
+    bar.style.width = "100%";
+    formArea.innerHTML = `<p class="status ok" style="font-size:1.05em">上传成功（共 ${(res.files || []).length} 个文件）</p>` +
+      `<p class="meta" style="margin-top:.6em">此链接已销毁，无需重复操作。</p>`;
+  } catch (e) {
+    await abortSession();
+    statusEl.className = "status err";
+    statusEl.textContent = "上传未完成：" + (e.message || e) + "（链接仍有效，可重试）";
+    uploading = false;
+    cancelBtn.style.display = "none";
+    render();
+  }
+};
+</script></body></html>"""
+
+
+def upload_html(max_bytes, expires):
+    exp = time.strftime("%m-%d %H:%M", time.localtime(expires))
+    return (
+        UPLOAD_PAGE
+        .replace("__MAX_BYTES__", str(int(max_bytes)))
+        .replace("__MAX_HUMAN__", html.escape(humansize(max_bytes)))
+        .replace("__EXPIRES__", html.escape(exp))
+    )
 
 
 def humansize(n):
@@ -344,8 +681,19 @@ class Handler(BaseHTTPRequestHandler):
             self._admin()
             return
         parts = self._token_parts()
-        if parts and len(parts) == 2:
+        if not parts:
+            self.send_error(404)
+            return
+        if len(parts) == 2:
             self._consume()
+        elif len(parts) == 3 and parts[2] == "begin":
+            self._upload_begin(parts[1])
+        elif len(parts) == 3 and parts[2] == "file":
+            self._upload_file(parts[1])
+        elif len(parts) == 3 and parts[2] == "commit":
+            self._upload_commit(parts[1])
+        elif len(parts) == 3 and parts[2] == "abort":
+            self._upload_abort(parts[1])
         else:
             self.send_error(404)
 
@@ -359,19 +707,26 @@ class Handler(BaseHTTPRequestHandler):
         with STORE.lock:
             rec = STORE.tokens.get(token)
             ok = rec is not None and usable(rec, now)
+            rec_copy = dict(rec) if ok else None
         if not ok:
             self._html(410, gone_html())
             return
-        if not path_allowed(rec):
+        if not path_allowed(rec_copy):
             self._html(410, gone_html())
             return
+        if rec_copy.get("kind") == "upload":
+            if not os.path.isdir(rec_copy["path"]):
+                self._html(410, gone_html())
+                return
+            self._html(200, upload_html(rec_copy.get("max_bytes", DEF_UPLOAD_MAX), rec_copy["expires"]))
+            return
         try:
-            st = os.stat(rec["path"])
-            name = rec.get("name") or os.path.basename(rec["path"])
+            st = os.stat(rec_copy["path"])
+            name = rec_copy.get("name") or os.path.basename(rec_copy["path"])
         except OSError:
             self._html(410, gone_html())
             return
-        self._html(200, landing_html(name, humansize(st.st_size), rec["expires"]))
+        self._html(200, landing_html(name, humansize(st.st_size), rec_copy["expires"]))
 
     def _consume(self):
         parts = self._token_parts()
@@ -379,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         with STORE.lock:
             rec = STORE.tokens.get(token)
-            if rec is None or not usable(rec, now):
+            if rec is None or rec.get("kind") == "upload" or not usable(rec, now):
                 rec = None
             else:
                 rec["state"] = "grace"
@@ -448,6 +803,203 @@ class Handler(BaseHTTPRequestHandler):
             print(f"burned {token[:8]}… -> {rec.get('name') or rec['path']}", flush=True)
             remove_ephemeral(to_clean)
 
+    # ---------- upload routes ----------
+
+    def _upload_begin(self, token):
+        now = time.time()
+        old_staged = []
+        with STORE.lock:
+            rec = STORE.tokens.get(token)
+            if rec is None or rec.get("kind") != "upload" or rec["state"] == "burned" or now >= rec["expires"]:
+                self._json(410, {"error": "link expired or already used"})
+                return
+            if not path_allowed(rec) or not os.path.isdir(rec["path"]):
+                self._json(410, {"error": "target directory unavailable"})
+                return
+            if rec["state"] == "uploading":
+                idle = now - (rec.get("last_activity") or rec["created"])
+                if idle < UPLOAD_IDLE_TIMEOUT:
+                    self._json(409, {"error": "another upload is already in progress"})
+                    return
+                old_staged = list(rec.get("staged") or [])
+            session_id = secrets.token_urlsafe(16)
+            rec["state"] = "uploading"
+            rec["session_id"] = session_id
+            rec["last_activity"] = now
+            rec["uploaded_bytes"] = 0
+            rec["staged"] = []
+            rec["attempts"] += 1
+            max_bytes = rec.get("max_bytes", DEF_UPLOAD_MAX)
+            STORE.save()
+        remove_staged(old_staged)
+        self._json(200, {"session": session_id, "max_bytes": max_bytes})
+
+    def _upload_file(self, token):
+        session = self.headers.get("X-Upload-Session", "")
+        raw_name = self.headers.get("X-Filename", "")
+        filename = sanitize_filename(raw_name)
+        if not filename:
+            self._json(400, {"error": "invalid filename"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "-1")
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._json(411, {"error": "Content-Length required"})
+            return
+
+        now = time.time()
+        with STORE.lock:
+            rec = STORE.tokens.get(token)
+            if rec is None or rec.get("kind") != "upload" or rec["state"] == "burned" or now >= rec["expires"]:
+                self._json(410, {"error": "link expired or already used"})
+                return
+            if rec["state"] != "uploading" or not rec.get("session_id") or not hmac.compare_digest(session, rec["session_id"]):
+                self._json(409, {"error": "invalid or expired upload session"})
+                return
+            max_bytes = rec.get("max_bytes", DEF_UPLOAD_MAX)
+            if rec.get("uploaded_bytes", 0) + length > max_bytes:
+                self._json(413, {"error": f"upload exceeds limit ({humansize(max_bytes)})"})
+                return
+            idx = len(rec.get("staged") or [])
+            rec["last_activity"] = now
+
+        os.makedirs(CACHE, exist_ok=True)
+        free = shutil.disk_usage(CACHE).free
+        if free < length + DISK_RESERVE:
+            self._json(507, {"error": "insufficient disk space"})
+            return
+
+        tmp_path = os.path.join(CACHE, f"up_{token}_{session[:8]}_{idx}_{secrets.token_hex(4)}.tmp")
+        written = 0
+        last_touch = now
+        try:
+            self.connection.settimeout(120)
+            with open(tmp_path, "wb") as out:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+                    t_now = time.time()
+                    if t_now - last_touch >= 10:
+                        last_touch = t_now
+                        with STORE.lock:
+                            cur = STORE.tokens.get(token)
+                            if cur and cur.get("session_id") == session:
+                                cur["last_activity"] = t_now
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            remove_cache_file(tmp_path)
+            self.close_connection = True
+            return
+
+        if written != length:
+            remove_cache_file(tmp_path)
+            self.close_connection = True
+            self._json(400, {"error": "incomplete upload"})
+            return
+
+        with STORE.lock:
+            cur = STORE.tokens.get(token)
+            if (
+                cur is None
+                or cur.get("kind") != "upload"
+                or cur["state"] != "uploading"
+                or not cur.get("session_id")
+                or not hmac.compare_digest(session, cur["session_id"])
+            ):
+                remove_cache_file(tmp_path)
+                self._json(409, {"error": "upload session no longer active"})
+                return
+            max_bytes = cur.get("max_bytes", DEF_UPLOAD_MAX)
+            if cur.get("uploaded_bytes", 0) + written > max_bytes:
+                remove_cache_file(tmp_path)
+                self._json(413, {"error": f"upload exceeds limit ({humansize(max_bytes)})"})
+                return
+            cur.setdefault("staged", []).append({"tmp": tmp_path, "name": filename, "size": written})
+            cur["uploaded_bytes"] = cur.get("uploaded_bytes", 0) + written
+            cur["last_activity"] = time.time()
+            uploaded_total = cur["uploaded_bytes"]
+            STORE.save()
+
+        self._json(200, {"name": filename, "size": written, "uploaded_bytes": uploaded_total})
+
+    def _upload_commit(self, token):
+        session = self.headers.get("X-Upload-Session", "")
+        now = time.time()
+        with STORE.lock:
+            rec = STORE.tokens.get(token)
+            if rec is None or rec.get("kind") != "upload" or rec["state"] == "burned" or now >= rec["expires"]:
+                self._json(410, {"error": "link expired or already used"})
+                return
+            if rec["state"] != "uploading" or not rec.get("session_id") or not hmac.compare_digest(session, rec["session_id"]):
+                self._json(409, {"error": "invalid or expired upload session"})
+                return
+            staged = list(rec.get("staged") or [])
+            if not staged:
+                self._json(400, {"error": "no files uploaded"})
+                return
+            dest_dir = rec["path"]
+            if not path_allowed(rec) or not os.path.isdir(dest_dir):
+                self._json(410, {"error": "target directory unavailable"})
+                return
+            # Reserve finalization under lock so concurrent commit cannot race.
+            rec["state"] = "burned"
+            rec["burned_at"] = now
+            rec["completed"] += 1
+            rec["session_id"] = None
+            rec["staged"] = []
+            STORE.save()
+
+        saved = []
+        total_size = 0
+        try:
+            for item in staged:
+                dst, final_name = unique_dest(dest_dir, item["name"])
+                move_into_place(item["tmp"], dst)
+                saved.append(final_name)
+                total_size += item.get("size", 0)
+        except OSError as e:
+            remove_staged(staged)
+            print(f"upload commit failed {token[:8]}…: {e}", flush=True)
+            self._json(500, {"error": f"failed to save files: {e}"})
+            return
+
+        with STORE.lock:
+            cur = STORE.tokens.get(token)
+            if cur is not None:
+                cur["files"] = saved
+                STORE.save()
+
+        print(f"uploaded {token[:8]}… -> {dest_dir} ({len(saved)} files, {humansize(total_size)})", flush=True)
+        self._json(200, {"ok": True, "files": saved})
+
+    def _upload_abort(self, token):
+        session = self.headers.get("X-Upload-Session", "")
+        staged = []
+        with STORE.lock:
+            rec = STORE.tokens.get(token)
+            if (
+                rec is not None
+                and rec.get("kind") == "upload"
+                and rec["state"] == "uploading"
+                and rec.get("session_id")
+                and hmac.compare_digest(session, rec["session_id"])
+            ):
+                staged = list(rec.get("staged") or [])
+                rec["staged"] = []
+                rec["session_id"] = None
+                rec["uploaded_bytes"] = 0
+                if time.time() < rec["expires"]:
+                    rec["state"] = "new"
+                STORE.save()
+        remove_staged(staged)
+        self._json(200, {"aborted": True})
+
     # ---------- admin routes ----------
 
     def _admin(self):
@@ -461,7 +1013,8 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             with STORE.lock:
                 out = [{
-                    "token": t, "path": r["path"], "state": r["state"],
+                    "token": t, "kind": r.get("kind", "download"),
+                    "path": r["path"], "state": r["state"],
                     "expires": r["expires"], "attempts": r["attempts"],
                     "usable": usable(r, now),
                 } for t, r in STORE.tokens.items()]
@@ -476,14 +1029,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/_admin/mint" and self.command == "POST":
-            raw = body.get("path", "")
-            strip = os.environ.get("BURN_STRIP_PREFIX", "").rstrip("/")
-            if strip and (raw == strip or raw.startswith(strip + "/")):
-                # container-side path (e.g. /srv/x) -> host-side under BURN_ROOT
-                raw = ROOT + raw[len(strip):]
-            elif not raw.startswith("/"):
-                raw = ROOT + "/" + raw
-            rp = os.path.realpath(raw)
+            rp = resolve_root_path(body.get("path", ""))
             if not in_dir(rp, ROOT):
                 self._json(403, {"error": "path outside BURN_ROOT"})
                 return
@@ -503,6 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             now = time.time()
             rec = {
+                "kind": "download",
                 "path": target_path,
                 "created": now,
                 "expires": now + int(body.get("ttl") or DEF_TTL),
@@ -525,9 +1072,48 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"token": token, "url": url, "dl_url": url + "/d"})
             return
 
+        if route == "/_admin/mint_upload" and self.command == "POST":
+            rp = resolve_root_path(body.get("path", ""))
+            if not in_dir(rp, ROOT):
+                self._json(403, {"error": "path outside BURN_ROOT"})
+                return
+            if not os.path.isdir(rp):
+                self._json(400, {"error": "target must be a directory"})
+                return
+            max_bytes = int(body.get("max_bytes") or DEF_UPLOAD_MAX)
+            if max_bytes <= 0:
+                self._json(400, {"error": "invalid max_bytes"})
+                return
+            now = time.time()
+            token = secrets.token_urlsafe(16)
+            rec = {
+                "kind": "upload",
+                "path": rp,
+                "created": now,
+                "expires": now + int(body.get("ttl") or DEF_TTL),
+                "max_bytes": max_bytes,
+                "state": "new",
+                "session_id": None,
+                "last_activity": None,
+                "uploaded_bytes": 0,
+                "staged": [],
+                "burned_at": None,
+                "attempts": 0,
+                "completed": 0,
+            }
+            with STORE.lock:
+                STORE.prune(now)
+                STORE.tokens[token] = rec
+                STORE.save()
+            url = f"{BASE}/b/{token}"
+            print(f"minted upload {token[:8]}… -> {rp} (max {humansize(max_bytes)})", flush=True)
+            self._json(200, {"token": token, "url": url, "max_bytes": max_bytes})
+            return
+
         if route == "/_admin/revoke" and self.command == "POST":
             token = body.get("token", "")
             to_clean = None
+            staged_clean = []
             with STORE.lock:
                 rec = STORE.tokens.get(token)
                 if rec is None:
@@ -535,9 +1121,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 rec["state"] = "burned"
                 rec["burned_at"] = time.time()
+                rec["session_id"] = None
+                staged_clean = list(rec.get("staged") or [])
+                rec["staged"] = []
                 to_clean = dict(rec)
                 STORE.save()
             remove_ephemeral(to_clean)
+            remove_staged(staged_clean)
             self._json(200, {"revoked": token})
             return
 

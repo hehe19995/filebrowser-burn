@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""burn — admin CLI for burnd (mint / ls / rm).
+"""burn — admin CLI for burnd (mint / drop / ls / rm).
 
 Config: reads KEY=VALUE lines from $BURN_ENV (default /etc/burn/burn.env).
 Required: BURN_KEY. Optional: BURN_ADMIN (default http://127.0.0.1:8099).
 
-    burn mint <path> [--ttl 24h] [--grace 90] [--rm]
+    burn mint <path> [--ttl 24h] [--grace 90]
+    burn drop <dir>  [--ttl 24h] [--max 500m]
     burn ls
     burn rm <token>
 """
@@ -29,7 +30,7 @@ def load_env(path):
                     cfg[k.strip()] = v.strip()
     except OSError:
         pass
-    for k in ("BURN_KEY", "BURN_ADMIN"):
+    for k in ("BURN_KEY", "BURN_ADMIN", "BURN_ROOT"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     return cfg
@@ -41,6 +42,15 @@ def parse_ttl(s):
         raise argparse.ArgumentTypeError(f"bad duration: {s}")
     n = int(m.group(1))
     return n * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def parse_size(s):
+    m = re.fullmatch(r"(\d+)([kmgt]?b?)", str(s).strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad size: {s}")
+    n = int(m.group(1))
+    unit = m.group(2).rstrip("b")
+    return n * {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[unit]
 
 
 def call(cfg, method, route, body=None):
@@ -67,12 +77,19 @@ def main():
     p = argparse.ArgumentParser(prog="burn")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    m = sub.add_parser("mint", help="mint a one-time link")
+    m = sub.add_parser("mint", help="mint a one-time download link")
     m.add_argument("path")
     m.add_argument("--ttl", type=parse_ttl, default=None,
                    help="link lifetime, e.g. 30m 24h 7d (default: server BURN_TTL)")
     m.add_argument("--grace", type=parse_ttl, default=None,
                    help="retry window after a broken download (default: server BURN_GRACE)")
+
+    d = sub.add_parser("drop", help="mint a one-time upload link for a directory")
+    d.add_argument("path", nargs="?", default=".")
+    d.add_argument("--ttl", type=parse_ttl, default=None,
+                   help="link lifetime, e.g. 30m 24h 7d (default: server BURN_TTL)")
+    d.add_argument("--max", dest="max_bytes", type=parse_size, default=None,
+                   help="max total upload size, e.g. 100m 500m 1g (default: server BURN_UPLOAD_MAX)")
 
     sub.add_parser("ls", help="list tokens")
 
@@ -97,13 +114,26 @@ def main():
         res = call(cfg, "POST", "/_admin/mint", body)
         print(res["url"])
         print(res["dl_url"], file=sys.stderr)
+    elif args.cmd == "drop":
+        path = args.path
+        if not path.startswith("/"):
+            root = cfg.get("BURN_ROOT", "/opt/filebrowser/storage")
+            path = root if path in ("", ".") else root.rstrip("/") + "/" + path
+        body = {"path": os.path.abspath(path)}
+        if args.ttl is not None:
+            body["ttl"] = args.ttl
+        if args.max_bytes is not None:
+            body["max_bytes"] = args.max_bytes
+        res = call(cfg, "POST", "/_admin/mint_upload", body)
+        print(res["url"])
     elif args.cmd == "ls":
         res = call(cfg, "GET", "/_admin/list")
         for t in res["tokens"]:
             flag = "usable" if t["usable"] else "dead"
+            kind = "up" if t.get("kind") == "upload" else "dl"
             exp = __import__("time").strftime("%m-%d %H:%M",
                                               __import__("time").localtime(t["expires"]))
-            print(f"{t['token']}  {flag:6}  exp {exp}  tries {t['attempts']}  {t['path']}")
+            print(f"{t['token']}  {kind}  {flag:6}  exp {exp}  tries {t['attempts']}  {t['path']}")
     elif args.cmd == "rm":
         call(cfg, "POST", "/_admin/revoke", {"token": args.token})
         print("revoked")
