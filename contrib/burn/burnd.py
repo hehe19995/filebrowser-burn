@@ -358,13 +358,109 @@ button:hover{{background:#3b76e0}}
 </style></head><body><main>{body}</main></body></html>"""
 
 
-def landing_html(name, size, expires):
+FETCH_MAX_BYTES = 200 * 1024 * 1024  # <= 200 MiB uses JS fetch to bypass NDM/IDM interception
+
+FETCH_DL_SCRIPT = r"""<div id="bar-wrap" style="display:none;margin:1em auto 0;max-width:20em;background:#232730;border-radius:8px;overflow:hidden;height:8px"><div id="bar" style="height:100%;width:0%;background:#4f8ef7;transition:width .1s"></div></div>
+<p id="status" class="meta" style="margin:.7em 0 0;font-size:.9em;min-height:1.4em"></p>
+<script>
+const DL_NAME = __DL_NAME__;
+const DL_SIZE = __DL_SIZE__;
+const btn = document.getElementById("dl-btn");
+const barWrap = document.getElementById("bar-wrap");
+const bar = document.getElementById("bar");
+const statusEl = document.getElementById("status");
+
+function human(n) {
+  const units = ["B","KB","MB","GB","TB"];
+  for (let i = 0; i < units.length; i++) {
+    if (n < 1024 || i === units.length - 1) return i === 0 ? n + " B" : n.toFixed(1) + " " + units[i];
+    n /= 1024;
+  }
+}
+
+btn.onclick = async () => {
+  btn.disabled = true;
+  btn.style.opacity = "0.5";
+  barWrap.style.display = "block";
+  bar.style.width = "0%";
+  statusEl.textContent = "正在连接...";
+  try {
+    const res = await fetch(location.pathname, { method: "POST" });
+    if (res.status === 410) {
+      statusEl.textContent = "此链接已失效。";
+      return;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const total = Number(res.headers.get("Content-Length")) || DL_SIZE;
+    let blob;
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      const samples = [{ t: performance.now(), b: 0 }];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        const now = performance.now();
+        samples.push({ t: now, b: received });
+        while (samples.length > 2 && samples[0].t < now - 2500) samples.shift();
+        const dt = (now - samples[0].t) / 1000;
+        const spd = dt >= 0.25 ? " · " + human(Math.max(0, (received - samples[0].b) / dt)) + "/s" : "";
+        if (total > 0) {
+          const pct = Math.min(100, Math.round((received / total) * 100));
+          bar.style.width = pct + "%";
+          statusEl.textContent = `正在下载（${pct}%${spd} · ${human(received)} / ${human(total)}）`;
+        } else {
+          statusEl.textContent = `正在下载（${human(received)}${spd}）`;
+        }
+      }
+      blob = new Blob(chunks, { type: res.headers.get("Content-Type") || "application/octet-stream" });
+    } else {
+      blob = await res.blob();
+    }
+    bar.style.width = "100%";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = DL_NAME;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    statusEl.style.color = "#52c480";
+    statusEl.textContent = "下载完成，此链接已销毁。";
+    btn.style.display = "none";
+  } catch (e) {
+    statusEl.style.color = "#f26b6b";
+    statusEl.textContent = "下载中断：" + (e.message || e) + "（短时间内可重试）";
+    btn.disabled = false;
+    btn.style.opacity = "1";
+  }
+};
+</script>"""
+
+
+def landing_html(name, size_bytes, expires):
     exp = time.strftime("%m-%d %H:%M", time.localtime(expires))
+    size_str = humansize(size_bytes)
+    if size_bytes <= FETCH_MAX_BYTES:
+        action = (
+            '<button id="dl-btn" type="button">下载并销毁</button>'
+            + FETCH_DL_SCRIPT
+            .replace("__DL_NAME__", json.dumps(name))
+            .replace("__DL_SIZE__", str(int(size_bytes)))
+        )
+        hint = "文件只会发出一次，之后链接永久失效。"
+    else:
+        action = '<form method="post"><button type="submit">下载并销毁</button></form>'
+        hint = "文件较大（超过 200 MB），将直接下载；如装有 NDM/IDM 插件请先暂停。"
     body = (
         f'<p class="name">{html.escape(name)}</p>'
-        f'<p class="meta">{size} · 有效期至 {exp}</p>'
-        f'<form method="post"><button type="submit">下载并销毁</button></form>'
-        f'<p class="hint">文件只会发出一次，之后链接永久失效。</p>'
+        f'<p class="meta">{size_str} · 有效期至 {exp}</p>'
+        f'{action}'
+        f'<p class="hint">{hint}</p>'
     )
     return PAGE.format(title="一次性文件", body=body)
 
@@ -783,7 +879,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self._html(410, gone_html())
             return
-        self._html(200, landing_html(name, humansize(st.st_size), rec_copy["expires"]))
+        self._html(200, landing_html(name, st.st_size, rec_copy["expires"]))
 
     def _consume(self):
         parts = self._token_parts()
