@@ -525,6 +525,20 @@ async function postJson(url, headers = {}) {
 
 const CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_RETRIES = 3;
+let speedSamples = [];
+
+function calcSpeed(now, totalLoaded) {
+  speedSamples.push({ t: now, b: totalLoaded });
+  const cutoff = now - 2500;
+  while (speedSamples.length > 2 && speedSamples[0].t < cutoff) {
+    speedSamples.shift();
+  }
+  const first = speedSamples[0];
+  const dt = (now - first.t) / 1000;
+  if (dt < 0.25) return "";
+  const bps = Math.max(0, (totalLoaded - first.b) / dt);
+  return human(bps) + "/s";
+}
 
 function sendChunk(blob, filename, fileId, offset, session, uploadedBefore, grandTotal) {
   return new Promise((resolve, reject) => {
@@ -537,9 +551,12 @@ function sendChunk(blob, filename, fileId, offset, session, uploadedBefore, gran
     xhr.setRequestHeader("X-Offset", String(offset));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && grandTotal > 0) {
-        const pct = Math.min(100, Math.round(((uploadedBefore + e.loaded) / grandTotal) * 100));
+        const loaded = uploadedBefore + e.loaded;
+        const pct = Math.min(100, Math.round((loaded / grandTotal) * 100));
         bar.style.width = pct + "%";
-        statusEl.textContent = `正在上传 ${filename}（${pct}%）`;
+        const spd = calcSpeed(performance.now(), loaded);
+        const speedPart = spd ? ` · ${spd}` : "";
+        statusEl.textContent = `正在上传 ${filename}（${pct}%${speedPart} · ${human(loaded)} / ${human(grandTotal)}）`;
       }
     };
     xhr.onload = () => {
@@ -608,6 +625,7 @@ submitBtn.onclick = async () => {
   if (uploading || files.length === 0) return;
   uploading = true;
   aborted = false;
+  speedSamples = [{ t: performance.now(), b: 0 }];
   submitBtn.disabled = true;
   cancelBtn.style.display = "inline-block";
   barWrap.style.display = "block";
