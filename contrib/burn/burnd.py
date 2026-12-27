@@ -608,7 +608,7 @@ def landing_html(name, size_bytes, expires):
     file_svg = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
     if size_bytes <= FETCH_MAX_BYTES:
         progress_html = '<div id="bar-wrap" class="progress-wrap"><div id="bar" class="progress-bar"></div></div><p id="status" class="status"></p>'
-        actions_html = f'<button id="dl-btn" type="button" class="button button--blue">{dl_svg}下载并销毁</button>'
+        actions_html = f'<button id="dl-btn" type="button" class="button button--blue">{dl_svg}下载</button>'
         hint = "文件只会发出一次，下载完成后此链接永久失效。"
         script = (
             FETCH_DL_SCRIPT
@@ -617,7 +617,7 @@ def landing_html(name, size_bytes, expires):
         )
     else:
         progress_html = ""
-        actions_html = f'<form method="post"><button type="submit" class="button button--blue">{dl_svg}下载并销毁</button></form>'
+        actions_html = f'<form method="post"><button type="submit" class="button button--blue">{dl_svg}下载</button></form>'
         hint = "文件较大（超过 200 MB），将直接下载；如装有 NDM/IDM 插件请先暂停。"
         script = ""
     content = (
@@ -914,7 +914,7 @@ def upload_html(max_bytes, expires):
     )
     actions = (
         '<button id="cancel" type="button" class="button button--flat" style="display:none">取消</button>'
-        '<button id="submit" type="button" class="button button--blue" disabled>上传并销毁</button>'
+        '<button id="submit" type="button" class="button button--blue" disabled>上传</button>'
     )
     script = UPLOAD_SCRIPT.replace("__MAX_BYTES__", str(int(max_bytes)))
     return quantum_shell("Burn Upload", "Burn Upload", content, actions, script)
