@@ -376,7 +376,7 @@ def gone_html():
              '<p class="hint">链接已被使用，或已过期。</p>')
 
 
-UPLOAD_PAGE = """<!doctype html><html lang="zh"><head>
+UPLOAD_PAGE = r"""<!doctype html><html lang="zh"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>一次性上传</title>
 <style>
@@ -523,18 +523,23 @@ async function postJson(url, headers = {}) {
   return data;
 }
 
-function uploadOne(file, session, uploadedBefore, grandTotal) {
+const CHUNK_SIZE = 8 * 1024 * 1024;
+const MAX_RETRIES = 3;
+
+function sendChunk(blob, filename, fileId, offset, session, uploadedBefore, grandTotal) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     currentXhr = xhr;
     xhr.open("POST", TOKEN_BASE + "/file");
     xhr.setRequestHeader("X-Upload-Session", session);
-    xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    xhr.setRequestHeader("X-Filename", encodeURIComponent(filename));
+    xhr.setRequestHeader("X-File-Id", String(fileId));
+    xhr.setRequestHeader("X-Offset", String(offset));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && grandTotal > 0) {
         const pct = Math.min(100, Math.round(((uploadedBefore + e.loaded) / grandTotal) * 100));
         bar.style.width = pct + "%";
-        statusEl.textContent = `正在上传 ${file.name}（${pct}%）`;
+        statusEl.textContent = `正在上传 ${filename}（${pct}%）`;
       }
     };
     xhr.onload = () => {
@@ -544,13 +549,46 @@ function uploadOne(file, session, uploadedBefore, grandTotal) {
       } else {
         let msg = "HTTP " + xhr.status;
         try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
-        reject(new Error(msg));
+        const err = new Error(msg);
+        err.status = xhr.status;
+        reject(err);
       }
     };
-    xhr.onerror = () => { currentXhr = null; reject(new Error("网络中断")); };
+    xhr.onerror = () => {
+      currentXhr = null;
+      const err = new Error("网络中断");
+      err.retryable = true;
+      reject(err);
+    };
     xhr.onabort = () => { currentXhr = null; reject(new Error("已取消")); };
-    xhr.send(file);
+    xhr.send(blob);
   });
+}
+
+async function uploadOne(file, fileId, session, uploadedBefore, grandTotal) {
+  let offset = 0;
+  do {
+    if (aborted) throw new Error("已取消");
+    const end = Math.min(file.size, offset + CHUNK_SIZE);
+    const slice = file.size === 0 ? file : file.slice(offset, end);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      if (aborted) throw new Error("已取消");
+      try {
+        await sendChunk(slice, file.name, fileId, offset, session, uploadedBefore + offset, grandTotal);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const retryable = err.retryable || (err.status && err.status >= 502 && err.status <= 504);
+        if (!retryable || attempt === MAX_RETRIES || aborted) throw err;
+        statusEl.textContent = `网络波动，${attempt}秒后重试 ${file.name}（${attempt}/${MAX_RETRIES}）...`;
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+      }
+    }
+    if (lastErr) throw lastErr;
+    offset = end;
+  } while (offset < file.size);
 }
 
 async function abortSession() {
@@ -586,7 +624,7 @@ submitBtn.onclick = async () => {
       if (aborted) throw new Error("已取消");
       const f = files[i];
       statusEl.textContent = `正在上传 (${i + 1}/${files.length}) ${f.name}...`;
-      await uploadOne(f, activeSession, doneBytes, grandTotal);
+      await uploadOne(f, i, activeSession, doneBytes, grandTotal);
       doneBytes += f.size;
       if (grandTotal > 0) bar.style.width = Math.min(100, Math.round((doneBytes / grandTotal) * 100)) + "%";
     }
@@ -627,6 +665,7 @@ def humansize(n):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "burnd/1.0"
+    protocol_version = "HTTP/1.1"
 
     # ---------- helpers ----------
 
@@ -841,6 +880,14 @@ class Handler(BaseHTTPRequestHandler):
         if not filename:
             self._json(400, {"error": "invalid filename"})
             return
+        file_id = (self.headers.get("X-File-Id") or "").strip()
+        try:
+            offset = int(self.headers.get("X-Offset") or "0")
+        except ValueError:
+            offset = -1
+        if offset < 0:
+            self._json(400, {"error": "invalid offset"})
+            return
         try:
             length = int(self.headers.get("Content-Length") or "-1")
         except ValueError:
@@ -850,6 +897,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         now = time.time()
+        existing_tmp = None
+        existing_size = 0
         with STORE.lock:
             rec = STORE.tokens.get(token)
             if rec is None or rec.get("kind") != "upload" or rec["state"] == "burned" or now >= rec["expires"]:
@@ -858,25 +907,47 @@ class Handler(BaseHTTPRequestHandler):
             if rec["state"] != "uploading" or not rec.get("session_id") or not hmac.compare_digest(session, rec["session_id"]):
                 self._json(409, {"error": "invalid or expired upload session"})
                 return
+            staged = rec.get("staged") or []
+            entry = None
+            if file_id:
+                for it in staged:
+                    if it.get("id") == file_id:
+                        entry = it
+                        break
+            if entry is not None:
+                existing_tmp = entry["tmp"]
+                existing_size = entry.get("size", 0)
+                if offset > existing_size:
+                    self._json(400, {"error": "chunk offset out of order"})
+                    return
+            elif offset > 0:
+                self._json(400, {"error": "missing initial chunk"})
+                return
             max_bytes = rec.get("max_bytes", DEF_UPLOAD_MAX)
-            if rec.get("uploaded_bytes", 0) + length > max_bytes:
+            new_file_size = max(existing_size, offset + length)
+            delta = new_file_size - existing_size
+            if rec.get("uploaded_bytes", 0) + delta > max_bytes:
                 self._json(413, {"error": f"upload exceeds limit ({humansize(max_bytes)})"})
                 return
-            idx = len(rec.get("staged") or [])
+            idx = len(staged)
             rec["last_activity"] = now
 
         os.makedirs(CACHE, exist_ok=True)
         free = shutil.disk_usage(CACHE).free
-        if free < length + DISK_RESERVE:
+        if free < delta + DISK_RESERVE:
             self._json(507, {"error": "insufficient disk space"})
             return
 
-        tmp_path = os.path.join(CACHE, f"up_{token}_{session[:8]}_{idx}_{secrets.token_hex(4)}.tmp")
+        created_new = existing_tmp is None
+        tmp_path = existing_tmp or os.path.join(CACHE, f"up_{token}_{session[:8]}_{idx}_{secrets.token_hex(4)}.tmp")
         written = 0
         last_touch = now
         try:
             self.connection.settimeout(120)
-            with open(tmp_path, "wb") as out:
+            mode = "wb" if created_new else "r+b"
+            with open(tmp_path, mode) as out:
+                if not created_new:
+                    out.seek(offset)
                 remaining = length
                 while remaining > 0:
                     chunk = self.rfile.read(min(256 * 1024, remaining))
@@ -892,13 +963,17 @@ class Handler(BaseHTTPRequestHandler):
                             cur = STORE.tokens.get(token)
                             if cur and cur.get("session_id") == session:
                                 cur["last_activity"] = t_now
+                if not created_new and written == length:
+                    out.truncate(offset + written)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-            remove_cache_file(tmp_path)
+            if created_new:
+                remove_cache_file(tmp_path)
             self.close_connection = True
             return
 
         if written != length:
-            remove_cache_file(tmp_path)
+            if created_new:
+                remove_cache_file(tmp_path)
             self.close_connection = True
             self._json(400, {"error": "incomplete upload"})
             return
@@ -912,21 +987,41 @@ class Handler(BaseHTTPRequestHandler):
                 or not cur.get("session_id")
                 or not hmac.compare_digest(session, cur["session_id"])
             ):
-                remove_cache_file(tmp_path)
+                if created_new:
+                    remove_cache_file(tmp_path)
                 self._json(409, {"error": "upload session no longer active"})
                 return
+            staged = cur.setdefault("staged", [])
+            entry = None
+            if file_id:
+                for it in staged:
+                    if it.get("id") == file_id:
+                        entry = it
+                        break
+            old_size = entry.get("size", 0) if entry is not None else 0
+            final_size = offset + written
+            size_delta = final_size - old_size
             max_bytes = cur.get("max_bytes", DEF_UPLOAD_MAX)
-            if cur.get("uploaded_bytes", 0) + written > max_bytes:
-                remove_cache_file(tmp_path)
+            if cur.get("uploaded_bytes", 0) + size_delta > max_bytes:
+                if created_new:
+                    remove_cache_file(tmp_path)
                 self._json(413, {"error": f"upload exceeds limit ({humansize(max_bytes)})"})
                 return
-            cur.setdefault("staged", []).append({"tmp": tmp_path, "name": filename, "size": written})
-            cur["uploaded_bytes"] = cur.get("uploaded_bytes", 0) + written
+            if entry is not None:
+                entry["size"] = final_size
+            else:
+                staged.append({
+                    "id": file_id or f"f{len(staged)}",
+                    "tmp": tmp_path,
+                    "name": filename,
+                    "size": final_size,
+                })
+            cur["uploaded_bytes"] = cur.get("uploaded_bytes", 0) + size_delta
             cur["last_activity"] = time.time()
             uploaded_total = cur["uploaded_bytes"]
             STORE.save()
 
-        self._json(200, {"name": filename, "size": written, "uploaded_bytes": uploaded_total})
+        self._json(200, {"name": filename, "size": final_size, "uploaded_bytes": uploaded_total})
 
     def _upload_commit(self, token):
         session = self.headers.get("X-Upload-Session", "")
