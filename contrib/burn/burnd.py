@@ -342,27 +342,185 @@ def pack_dir(src_dir, token):
     return final_path, f"{base_name}.zip"
 
 
-PAGE = """<!doctype html><html lang="zh"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>{title}</title>
-<style>
-body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#14161a;color:#e8e8e8;
-font:15px/1.6 -apple-system,system-ui,sans-serif}}
-main{{max-width:26em;padding:2em;text-align:center}}
-.name{{font-size:1.25em;font-weight:600;word-break:break-all}}
-.meta{{color:#9aa0a6}}
-button{{margin-top:1.2em;padding:.7em 1.6em;font-size:1em;border:0;border-radius:8px;
-background:#4f8ef7;color:#fff;cursor:pointer}}
-button:hover{{background:#3b76e0}}
-.hint{{margin-top:1.5em;font-size:.85em;color:#777}}
-</style></head><body><main>{body}</main></body></html>"""
+QUANTUM_CSS = r"""
+  :root {
+    --blue: #2196f3;
+    --dark-blue: #1e88e5;
+    --red: #f44336;
+    --icon-green: #4caf50;
+    --borderRadius: 0.85rem;
+    --borderWidth: 2px;
+    --pageBg: #f3f5f8;
+    --background: #ffffff;
+    --alt-background: #f5f7fa;
+    --surfacePrimary: #f4f6f8;
+    --surfaceSecondary: #e5e9ef;
+    --divider: rgba(0, 0, 0, 0.08);
+    --textPrimary: #2c333a;
+    --textSecondary: #6b7683;
+    --windowShadow:
+      0 1px 1px hsl(0deg 0% 0% / 6%),
+      0 2px 2px hsl(0deg 0% 0% / 6%),
+      0 4px 4px hsl(0deg 0% 0% / 6%),
+      0 8px 8px hsl(0deg 0% 0% / 6%),
+      0 16px 16px hsl(0deg 0% 0% / 6%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --pageBg: #11181e;
+      --background: #172027;
+      --alt-background: #1e2932;
+      --surfacePrimary: #1e2932;
+      --surfaceSecondary: #2a3742;
+      --divider: rgba(255, 255, 255, 0.09);
+      --textPrimary: #ecf0f4;
+      --textSecondary: #97a6b4;
+      --windowShadow:
+        0 2px 4px hsl(0deg 0% 0% / 22%),
+        0 8px 16px hsl(0deg 0% 0% / 26%),
+        0 18px 36px hsl(0deg 0% 0% / 30%);
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100%; }
+  body {
+    font: 15px/1.55 Roboto, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+    background: var(--pageBg);
+    color: var(--textPrimary);
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 20px 16px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .floating-window {
+    width: 100%; max-width: 440px;
+    background: var(--background);
+    border: var(--borderWidth) solid var(--surfaceSecondary);
+    border-radius: var(--borderRadius);
+    box-shadow: var(--windowShadow);
+    overflow: hidden;
+  }
+  .prompt-taskbar {
+    display: flex; align-items: center;
+    padding: 13px 20px;
+    background: var(--alt-background);
+    border-bottom: 1px solid var(--divider);
+  }
+  .prompt-title { font-size: 15px; font-weight: 600; color: var(--textPrimary); }
+  .card-content { padding: 22px 20px 18px; }
+  .item-card {
+    display: flex; align-items: center; gap: 14px;
+    padding: 14px; border-radius: var(--borderRadius);
+    background: var(--surfacePrimary);
+    border: 1px solid var(--divider);
+  }
+  .item-icon {
+    width: 44px; height: 44px; flex-shrink: 0; border-radius: 12px;
+    display: grid; place-items: center;
+    background: rgba(33, 150, 243, 0.13); color: var(--blue);
+  }
+  .item-info { min-width: 0; flex: 1; text-align: left; }
+  .item-name { margin: 0; font-size: 15px; font-weight: 600; word-break: break-all; line-height: 1.35; }
+  .item-meta { margin: 4px 0 0; font-size: 12.5px; color: var(--textSecondary); font-variant-numeric: tabular-nums; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .meta-chip {
+    display: inline-flex; align-items: center;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--surfacePrimary); border: 1px solid var(--divider);
+    font-size: 12px; color: var(--textSecondary); font-variant-numeric: tabular-nums;
+  }
+  .drop {
+    border: 2px dashed var(--surfaceSecondary);
+    background: var(--surfacePrimary);
+    border-radius: var(--borderRadius);
+    padding: 24px 16px; text-align: center; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .drop:hover, .drop.over { border-color: var(--blue); background: rgba(33, 150, 243, 0.06); }
+  .drop-title { margin: 8px 0 2px; font-weight: 600; font-size: 14px; }
+  .drop-sub { margin: 0; font-size: 12.5px; color: var(--textSecondary); }
+  .file-list {
+    list-style: none; margin: 12px 0 0; padding: 0;
+    max-height: 180px; overflow: auto; display: flex; flex-direction: column; gap: 6px;
+  }
+  .file-list li {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px; border-radius: 10px;
+    background: var(--surfacePrimary); border: 1px solid var(--divider);
+    font-size: 13.5px;
+  }
+  .file-list .fn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-list .sz { color: var(--textSecondary); font-size: 12px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .file-list .rm {
+    border: 0; background: transparent; color: var(--textSecondary);
+    cursor: pointer; font-size: 17px; line-height: 1; padding: 2px 5px; border-radius: 6px;
+  }
+  .file-list .rm:hover { color: var(--red); background: var(--surfaceSecondary); }
+  .summary { margin: 10px 0 0; font-size: 13px; color: var(--textSecondary); font-variant-numeric: tabular-nums; }
+  .summary.err { color: var(--red); }
+  .progress-wrap {
+    display: none; margin-top: 14px; height: 8px; border-radius: 999px;
+    background: var(--surfaceSecondary); overflow: hidden;
+  }
+  .progress-bar { height: 100%; width: 0%; background: var(--blue); border-radius: 999px; transition: width .12s linear; }
+  .status { margin: 10px 0 0; font-size: 13px; color: var(--textSecondary); font-variant-numeric: tabular-nums; min-height: 18px; }
+  .status.ok { color: var(--icon-green); font-weight: 600; }
+  .status.err { color: var(--red); }
+  .hint { margin: 14px 0 0; font-size: 12.5px; color: var(--textSecondary); line-height: 1.5; }
+  .card-actions {
+    display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    padding: 12px 20px 16px;
+    border-top: 1px solid var(--divider);
+    background: var(--alt-background);
+  }
+  .card-actions form { margin: 0; }
+  .button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    padding: 0 18px; height: 38px; border: 0;
+    border-radius: var(--borderRadius); cursor: pointer;
+    font: 600 13.5px/1 inherit; letter-spacing: .02em;
+    transition: transform .1s, opacity .15s, background-color .15s;
+  }
+  .button:active:not(:disabled) { transform: scale(0.98); }
+  .button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .button--blue { background: var(--blue); color: #fff; }
+  .button--blue:hover:not(:disabled) { background: var(--dark-blue); }
+  .button--flat { background: var(--surfaceSecondary); color: var(--textPrimary); }
+  .button--flat:hover:not(:disabled) { filter: brightness(0.95); }
+  .gone-box { text-align: center; padding: 14px 6px 8px; }
+  .gone-box h2 { margin: 12px 0 6px; font-size: 18px; }
+  .gone-box p { margin: 0; font-size: 13.5px; color: var(--textSecondary); }
+"""
+
+
+def human_remaining(expires):
+    secs = max(0, int(expires - time.time()))
+    if secs >= 86400:
+        return f"剩余 {secs // 86400} 天"
+    if secs >= 3600:
+        return f"剩余 {secs // 3600} 小时"
+    return f"剩余 {max(1, secs // 60)} 分钟"
+
+
+def quantum_shell(page_title, header_title, content_html, actions_html="", extra_script=""):
+    footer = f'<div class="card-actions">{actions_html}</div>' if actions_html else ""
+    return (
+        '<!doctype html><html lang="zh"><head>'
+        '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<meta name="referrer" content="no-referrer"><title>{html.escape(page_title)}</title>'
+        f'<style>{QUANTUM_CSS}</style></head><body>'
+        '<main class="floating-window">'
+        f'<header class="prompt-taskbar"><span class="prompt-title">{html.escape(header_title)}</span></header>'
+        f'<div class="card-content">{content_html}</div>'
+        f'{footer}'
+        f'</main>{extra_script}</body></html>'
+    )
 
 
 FETCH_MAX_BYTES = 200 * 1024 * 1024  # <= 200 MiB uses JS fetch to bypass NDM/IDM interception
 
-FETCH_DL_SCRIPT = r"""<div id="bar-wrap" style="display:none;margin:1em auto 0;max-width:20em;background:#232730;border-radius:8px;overflow:hidden;height:8px"><div id="bar" style="height:100%;width:0%;background:#4f8ef7;transition:width .1s"></div></div>
-<p id="status" class="meta" style="margin:.7em 0 0;font-size:.9em;min-height:1.4em"></p>
-<script>
+FETCH_DL_SCRIPT = r"""<script>
 const DL_NAME = __DL_NAME__;
 const DL_SIZE = __DL_SIZE__;
 const btn = document.getElementById("dl-btn");
@@ -380,13 +538,14 @@ function human(n) {
 
 btn.onclick = async () => {
   btn.disabled = true;
-  btn.style.opacity = "0.5";
   barWrap.style.display = "block";
   bar.style.width = "0%";
+  statusEl.className = "status";
   statusEl.textContent = "正在连接...";
   try {
     const res = await fetch(location.pathname, { method: "POST" });
     if (res.status === 410) {
+      statusEl.className = "status err";
       statusEl.textContent = "此链接已失效。";
       return;
     }
@@ -429,14 +588,13 @@ btn.onclick = async () => {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    statusEl.style.color = "#52c480";
-    statusEl.textContent = "下载完成，此链接已销毁。";
+    statusEl.className = "status ok";
+    statusEl.textContent = "✓ 下载完成，此链接已销毁。";
     btn.style.display = "none";
   } catch (e) {
-    statusEl.style.color = "#f26b6b";
+    statusEl.className = "status err";
     statusEl.textContent = "下载中断：" + (e.message || e) + "（短时间内可重试）";
     btn.disabled = false;
-    btn.style.opacity = "1";
   }
 };
 </script>"""
@@ -445,90 +603,54 @@ btn.onclick = async () => {
 def landing_html(name, size_bytes, expires):
     exp = time.strftime("%m-%d %H:%M", time.localtime(expires))
     size_str = humansize(size_bytes)
+    rem = human_remaining(expires)
+    dl_svg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'
+    file_svg = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
     if size_bytes <= FETCH_MAX_BYTES:
-        action = (
-            '<button id="dl-btn" type="button">下载并销毁</button>'
-            + FETCH_DL_SCRIPT
+        progress_html = '<div id="bar-wrap" class="progress-wrap"><div id="bar" class="progress-bar"></div></div><p id="status" class="status"></p>'
+        actions_html = f'<button id="dl-btn" type="button" class="button button--blue">{dl_svg}下载并销毁</button>'
+        hint = "文件只会发出一次，下载完成后此链接永久失效。"
+        script = (
+            FETCH_DL_SCRIPT
             .replace("__DL_NAME__", json.dumps(name))
             .replace("__DL_SIZE__", str(int(size_bytes)))
         )
-        hint = "文件只会发出一次，之后链接永久失效。"
     else:
-        action = '<form method="post"><button type="submit">下载并销毁</button></form>'
+        progress_html = ""
+        actions_html = f'<form method="post"><button type="submit" class="button button--blue">{dl_svg}下载并销毁</button></form>'
         hint = "文件较大（超过 200 MB），将直接下载；如装有 NDM/IDM 插件请先暂停。"
-    body = (
-        f'<p class="name">{html.escape(name)}</p>'
-        f'<p class="meta">{size_str} · 有效期至 {exp}</p>'
-        f'{action}'
+        script = ""
+    content = (
+        '<div class="item-card">'
+        f'<div class="item-icon">{file_svg}</div>'
+        '<div class="item-info">'
+        f'<p class="item-name">{html.escape(name)}</p>'
+        f'<p class="item-meta">{html.escape(size_str)}</p>'
+        '</div></div>'
+        '<div class="meta-row">'
+        f'<span class="meta-chip">{html.escape(rem)}</span>'
+        f'<span class="meta-chip">有效期至 {html.escape(exp)}</span>'
+        '<span class="meta-chip">仅可下载 1 次</span>'
+        '</div>'
+        f'{progress_html}'
         f'<p class="hint">{hint}</p>'
     )
-    return PAGE.format(title="一次性文件", body=body)
+    return quantum_shell("Burn Link", "Burn Link", content, actions_html, script)
 
 
 def gone_html():
-    return PAGE.format(
-        title="链接已失效",
-        body='<p class="name">此链接已失效</p>'
-             '<p class="hint">链接已被使用，或已过期。</p>')
+    content = (
+        '<div class="gone-box">'
+        '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="color:var(--textSecondary)">'
+        '<circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>'
+        '<h2>此链接已失效</h2>'
+        '<p>文件已被提取、上传已完成，或链接已超过有效期。</p>'
+        '</div>'
+    )
+    return quantum_shell("链接已失效", "链接已失效", content)
 
 
-UPLOAD_PAGE = r"""<!doctype html><html lang="zh"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>一次性上传</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:#14161a;color:#e8e8e8;
-font:15px/1.6 -apple-system,system-ui,sans-serif;padding:1.2em}
-main{width:100%;max-width:30em;padding:1.8em;background:#1c1f26;border:1px solid #2b303b;border-radius:14px;text-align:center}
-.title{margin:0;font-size:1.25em;font-weight:600;word-break:break-all}
-.meta{margin:.35em 0 1.2em;color:#9aa0a6;font-size:.9em}
-.drop{border:2px dashed #3a4150;border-radius:10px;padding:1.6em 1em;cursor:pointer;transition:border-color .15s,background .15s}
-.drop.over{border-color:#4f8ef7;background:rgba(79,142,247,.08)}
-.drop p{margin:0;color:#c2c7d0}
-.drop small{color:#7d8594}
-.list{margin:1em 0 0;padding:0;list-style:none;text-align:left;max-height:14em;overflow:auto}
-.list li{display:flex;align-items:center;justify-content:space-between;gap:.6em;padding:.45em .6em;
-border-radius:6px;background:#14161a;margin-bottom:.4em;font-size:.9em}
-.list .fn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.list .sz{color:#8c93a0;flex-shrink:0;font-size:.85em}
-.list .rm{background:none;border:0;color:#8c93a0;cursor:pointer;font-size:1.1em;padding:0 .3em;margin:0}
-.list .rm:hover{color:#f26b6b}
-.summary{margin:.7em 0 0;font-size:.88em;color:#9aa0a6}
-.summary.err{color:#f26b6b}
-.bar-wrap{display:none;margin-top:1em;background:#14161a;border-radius:8px;overflow:hidden;height:8px}
-.bar{height:100%;width:0%;background:#4f8ef7;transition:width .1s}
-.status{margin:.7em 0 0;font-size:.9em;color:#c2c7d0;min-height:1.4em}
-.status.err{color:#f26b6b}
-.status.ok{color:#52c480}
-.actions{display:flex;gap:.6em;justify-content:center;margin-top:1.1em}
-button.primary,button.ghost{padding:.68em 1.4em;font-size:.95em;border:0;border-radius:8px;cursor:pointer}
-button.primary{background:#4f8ef7;color:#fff}
-button.primary:hover:not(:disabled){background:#3b76e0}
-button.primary:disabled{opacity:.45;cursor:not-allowed}
-button.ghost{background:#2a2f3a;color:#d6dae2}
-button.ghost:hover:not(:disabled){background:#353b49}
-.hint{margin:1.2em 0 0;font-size:.82em;color:#777}
-</style></head><body><main>
-<p class="title">一次性上传</p>
-<p class="meta">总上限 __MAX_HUMAN__ · 有效期至 __EXPIRES__</p>
-<div id="form-area">
-  <div id="drop" class="drop">
-    <p>点击选择文件，或拖拽到此处</p>
-    <small>支持一次选择多个文件</small>
-    <input id="picker" type="file" multiple hidden>
-  </div>
-  <ul id="list" class="list"></ul>
-  <p id="summary" class="summary"></p>
-  <div id="bar-wrap" class="bar-wrap"><div id="bar" class="bar"></div></div>
-  <p id="status" class="status"></p>
-  <div class="actions">
-    <button id="cancel" type="button" class="ghost" style="display:none">取消</button>
-    <button id="submit" type="button" class="primary" disabled>上传并销毁链接</button>
-  </div>
-</div>
-<p class="hint">本链接仅可提交一次，上传完成后永久失效。</p>
-</main>
-<script>
+UPLOAD_SCRIPT = r"""<script>
 const MAX_BYTES = __MAX_BYTES__;
 const TOKEN_BASE = location.pathname.replace(/\/+$/, "");
 const drop = document.getElementById("drop");
@@ -588,7 +710,7 @@ function render() {
     summaryEl.className = "summary err";
     submitBtn.disabled = true;
   } else {
-    summaryEl.textContent = `已选 ${files.length} 个文件，共 ${human(total)}`;
+    summaryEl.textContent = `已选 ${files.length} 个文件 · 共 ${human(total)}`;
     summaryEl.className = "summary";
     submitBtn.disabled = uploading;
   }
@@ -723,7 +845,7 @@ submitBtn.onclick = async () => {
   aborted = false;
   speedSamples = [{ t: performance.now(), b: 0 }];
   submitBtn.disabled = true;
-  cancelBtn.style.display = "inline-block";
+  cancelBtn.style.display = "inline-flex";
   barWrap.style.display = "block";
   bar.style.width = "0%";
   statusEl.className = "status";
@@ -746,8 +868,14 @@ submitBtn.onclick = async () => {
     const res = await postJson(TOKEN_BASE + "/commit", { "X-Upload-Session": activeSession });
     activeSession = null;
     bar.style.width = "100%";
-    formArea.innerHTML = `<p class="status ok" style="font-size:1.05em">上传成功（共 ${(res.files || []).length} 个文件）</p>` +
-      `<p class="meta" style="margin-top:.6em">此链接已销毁，无需重复操作。</p>`;
+    cancelBtn.style.display = "none";
+    submitBtn.style.display = "none";
+    formArea.innerHTML =
+      `<div class="gone-box">` +
+      `<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--icon-green)"><circle cx="12" cy="12" r="10"/><polyline points="9 12 11.5 14.5 16 9.5"/></svg>` +
+      `<h2>上传成功（共 ${(res.files || []).length} 个文件）</h2>` +
+      `<p>此链接已销毁，无需重复操作。</p>` +
+      `</div>`;
   } catch (e) {
     await abortSession();
     statusEl.className = "status err";
@@ -757,17 +885,39 @@ submitBtn.onclick = async () => {
     render();
   }
 };
-</script></body></html>"""
+</script>"""
 
 
 def upload_html(max_bytes, expires):
     exp = time.strftime("%m-%d %H:%M", time.localtime(expires))
-    return (
-        UPLOAD_PAGE
-        .replace("__MAX_BYTES__", str(int(max_bytes)))
-        .replace("__MAX_HUMAN__", html.escape(humansize(max_bytes)))
-        .replace("__EXPIRES__", html.escape(exp))
+    rem = human_remaining(expires)
+    max_str = humansize(max_bytes)
+    cloud_svg = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--blue)"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>'
+    content = (
+        '<div id="form-area">'
+        '<div id="drop" class="drop">'
+        f'{cloud_svg}'
+        '<p class="drop-title">点击选择文件，或拖拽到此处</p>'
+        f'<p class="drop-sub">支持多选 · 单次总上限 {html.escape(max_str)}</p>'
+        '<input id="picker" type="file" multiple hidden>'
+        '</div>'
+        '<div class="meta-row">'
+        f'<span class="meta-chip">{html.escape(rem)}</span>'
+        f'<span class="meta-chip">有效期至 {html.escape(exp)}</span>'
+        '<span class="meta-chip">仅可提交 1 次</span>'
+        '</div>'
+        '<ul id="list" class="file-list"></ul>'
+        '<p id="summary" class="summary"></p>'
+        '<div id="bar-wrap" class="progress-wrap"><div id="bar" class="progress-bar"></div></div>'
+        '<p id="status" class="status"></p>'
+        '</div>'
     )
+    actions = (
+        '<button id="cancel" type="button" class="button button--flat" style="display:none">取消</button>'
+        '<button id="submit" type="button" class="button button--blue" disabled>上传并销毁</button>'
+    )
+    script = UPLOAD_SCRIPT.replace("__MAX_BYTES__", str(int(max_bytes)))
+    return quantum_shell("Burn Upload", "Burn Upload", content, actions, script)
 
 
 def humansize(n):
